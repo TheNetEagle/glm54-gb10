@@ -4,6 +4,9 @@ Running [`zai-org/GLM-5.4`](https://huggingface.co/zai-org/GLM-5.4) (754B total 
 **8× DGX Spark** with tensor parallelism 8, using the [`RadixArk/GLM-5.4-NVFP4`](https://huggingface.co/RadixArk/GLM-5.4-NVFP4)
 checkpoint (435 GiB) and vLLM's official day-0 image `vllm/vllm-openai:glm54-arm64-cu132`.
 
+Discussion: [NVIDIA Developer Forums thread](https://forums.developer.nvidia.com/t/glm-5-4-nvfp4-running-on-8x-dgx-spark-19-20-tok-s-patches-recipe/393484)
+· upstream bug report on [vllm-project/vllm#77220](https://github.com/vllm-project/vllm/pull/77220#issuecomment-8030889119).
+
 Out of the box the official image does not run GLM-5.4 on GB10:
 
 1. **Loop attention needs FlashMLA-sparse or FlashInfer-MLA-sparse**, and both are Hopper / datacenter-Blackwell only.
