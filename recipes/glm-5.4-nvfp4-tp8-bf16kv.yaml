@@ -1,8 +1,8 @@
 recipe_version: "1"
-name: GLM-5.4-NVFP4-TP8-sm12x-trial
-description: GLM-5.4 (RadixArk NVFP4) TP8 on 8x DGX Spark (GB10), official glm54 image + sm12x sparse-MLA port. See README.
+name: GLM-5.4-NVFP4-TP8-bf16kv
+description: bf16 KV (reference precision). CUDA graphs + MTP k=2. ~310K-token KV pool on 8x GB10. Image vllm-glm54:sm12x-p4 (or p3).
 cluster_only: true
-container: vllm-glm54:sm12x-p3
+container: vllm-glm54:sm12x-p4
 model: RadixArk/GLM-5.4-NVFP4
 defaults:
   port: 8000
@@ -40,7 +40,6 @@ command: |
     --max-num-seqs {max_num_seqs} \
     --max-num-batched-tokens 4096 \
     --block-size 64 \
-    --enforce-eager \
     --limit-mm-per-prompt '{{"image":0,"video":0}}' \
     --enable-prefix-caching \
     --enable-chunked-prefill \
@@ -49,4 +48,5 @@ command: |
     --tool-call-parser glm47 \
     --enable-auto-tool-choice \
     --distributed-executor-backend ray \
+    --speculative-config '{{"method":"mtp","num_speculative_tokens":2}}' \
     --seed 42

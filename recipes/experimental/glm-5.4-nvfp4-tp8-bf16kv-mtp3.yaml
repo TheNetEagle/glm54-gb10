@@ -1,0 +1,52 @@
+recipe_version: "1"
+name: GLM-5.4-NVFP4-TP8-bf16kv-mtp3
+description: Experimental: MTP k=3 (slower than k=2 here, tighter memory during load).
+cluster_only: true
+container: vllm-glm54:sm12x-p4
+model: RadixArk/GLM-5.4-NVFP4
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 8
+  gpu_memory_utilization: 0.75
+  max_model_len: 262144
+  max_num_seqs: 8
+env:
+  VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "600"
+  VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+  HF_HUB_OFFLINE: "1"
+  TRANSFORMERS_OFFLINE: "1"
+  PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+  VLLM_ALLREDUCE_USE_SYMM_MEM: "0"
+  NCCL_DEBUG: INFO
+  NCCL_NET: IB
+  NCCL_IB_DISABLE: "0"
+  NCCL_IB_ROCE_VERSION_NUM: "2"
+  NCCL_IB_ADDR_FAMILY: AF_INET
+  NCCL_NVLS_ENABLE: "0"
+  NCCL_CROSS_NIC: "0"
+  NCCL_IB_MERGE_NICS: "0"
+  NCCL_CUMEM_ENABLE: "0"
+  NCCL_IGNORE_CPU_AFFINITY: "1"
+  TORCH_NCCL_ASYNC_ERROR_HANDLING: "1"
+command: |
+  vllm serve RadixArk/GLM-5.4-NVFP4 \
+    --revision 846b0582a7c70ddbfc435c6f4a974833139c2c97 \
+    --served-model-name RadixArk/GLM-5.4-NVFP4 glm-5.4 \
+    --host {host} --port {port} \
+    --tensor-parallel-size {tensor_parallel} \
+    --gpu-memory-utilization {gpu_memory_utilization} \
+    --max-model-len {max_model_len} \
+    --max-num-seqs {max_num_seqs} \
+    --max-num-batched-tokens 4096 \
+    --block-size 64 \
+    --limit-mm-per-prompt '{{"image":0,"video":0}}' \
+    --enable-prefix-caching \
+    --enable-chunked-prefill \
+    --load-format safetensors \
+    --reasoning-parser glm45 \
+    --tool-call-parser glm47 \
+    --enable-auto-tool-choice \
+    --distributed-executor-backend ray \
+    --speculative-config '{{"method":"mtp","num_speculative_tokens":3}}' \
+    --seed 42

@@ -99,3 +99,26 @@ if s.count(old) != 1:
     sys.exit(f"PATCH FAIL ({s.count(old)} matches) in layout.py")
 f.write_text(s.replace(old, new))
 print("patched", f)
+
+# 4. fp8_ds_mla KV on sm12x: FlashMLA's fp8 sparse decode (flash_mla_with_kvcache) is SM90/SM100 only.
+#    On GB10 every fp8 bank call (decode and, at <32 heads/rank, prefill too) goes to the Triton kernel,
+#    which dequantizes the 656-byte rows in registers. Returns FlashMLA's shapes: out (1,T,H,512), lse (1,H,T).
+f = P / "v1/attention/backends/mla/flashmla_sparse.py"
+s = f.read_text()
+old = "        # q shape: (batch, seq_len, num_heads, head_dim)\n"
+new = (
+    "        if current_platform.is_device_capability_family(120):\n"
+    "            # sm12x port: Triton fp8_ds_mla sparse MLA (any head count, no padding)\n"
+    "            from vllm.v1.attention.ops.sm12x_sparse_mla import sparse_mla_fwd_sm12x_fp8\n"
+    "            assert q.size(0) == 1 and topk_indices.size(0) == 1\n"
+    "            out, lse = sparse_mla_fwd_sm12x_fp8(\n"
+    "                q[0], kv_c_and_k_pe_cache, topk_indices[0], self.softmax_scale,\n"
+    "                topk_length=topk_length,\n"
+    "            )\n"
+    "            return out.unsqueeze(0), lse.transpose(0, 1).unsqueeze(0)\n"
+    + old
+)
+if s.count(old) != 1:
+    sys.exit(f"PATCH FAIL ({s.count(old)} matches) fp8 kernel anchor")
+f.write_text(s.replace(old, new))
+print("patched", f, "(fp8)")

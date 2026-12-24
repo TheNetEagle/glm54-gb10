@@ -26,7 +26,7 @@ def _sparse_mla_fwd_kernel(
     Q, KV, IDX, LENS, OUT, LSE, PACC, PML,
     s_kv, num_heads, topk, sm_scale_log2, per_split,
     stride_qt, stride_qh,
-    stride_kv,
+    stride_kv, stride_kp,
     stride_it,
     stride_ot, stride_oh,
     stride_lt, stride_lh,
@@ -36,6 +36,7 @@ def _sparse_mla_fwd_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_K: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
+    FP8: tl.constexpr,
 ):
     t = tl.program_id(0)
     hb = tl.program_id(1)
@@ -66,9 +67,30 @@ def _sparse_mla_fwd_kernel(
         rows = tl.load(idx_base + offs_k, mask=in_range, other=-1)
         valid = in_range & (rows >= 0) & (rows < s_kv)
         rows = tl.where(valid, rows, 0).to(tl.int64)
-        kv_ptr = KV + rows[:, None] * stride_kv
-        kv_n = tl.load(kv_ptr + offs_v[None, :], mask=valid[:, None], other=0.0)
-        kv_r = tl.load(kv_ptr + D_V + offs_r[None, :], mask=valid[:, None], other=0.0)
+        # rows live in 64-row pages that need not be back to back
+        rows = (rows // 64) * stride_kp + (rows % 64) * stride_kv
+        if FP8:
+            # fp8_ds_mla row (bytes): [0, 512) e4m3 latent, [512, 528) 4 fp32 scales
+            # (one per 128 values), [528, 656) 64 bf16 rope dims.
+            row_ptr = KV + rows
+            raw = tl.load((row_ptr[:, None] + offs_v[None, :]).to(tl.pointer_type(tl.float8e4nv)),
+                          mask=valid[:, None], other=0.0)
+            sc_ptr = (row_ptr + D_V).to(tl.pointer_type(tl.float32))
+            s0 = tl.load(sc_ptr + 0, mask=valid, other=0.0)
+            s1 = tl.load(sc_ptr + 1, mask=valid, other=0.0)
+            s2 = tl.load(sc_ptr + 2, mask=valid, other=0.0)
+            s3 = tl.load(sc_ptr + 3, mask=valid, other=0.0)
+            grp = (offs_v // 128)[None, :]
+            sc = tl.where(grp == 0, s0[:, None],
+                          tl.where(grp == 1, s1[:, None],
+                                   tl.where(grp == 2, s2[:, None], s3[:, None])))
+            kv_n = (raw.to(tl.float32) * sc).to(tl.bfloat16)
+            rope_ptr = (row_ptr + D_V + 16).to(tl.pointer_type(tl.bfloat16))
+            kv_r = tl.load(rope_ptr[:, None] + offs_r[None, :], mask=valid[:, None], other=0.0)
+        else:
+            kv_ptr = KV + rows[:, None]
+            kv_n = tl.load(kv_ptr + offs_v[None, :], mask=valid[:, None], other=0.0)
+            kv_r = tl.load(kv_ptr + D_V + offs_r[None, :], mask=valid[:, None], other=0.0)
 
         s = tl.dot(q_n, tl.trans(kv_n))
         s = tl.dot(q_r, tl.trans(kv_r), s)
@@ -154,37 +176,21 @@ def _num_sms() -> int:
     return _SMS
 
 
-def sparse_mla_fwd_sm12x(
-    q: torch.Tensor,
-    kv: torch.Tensor,
-    indices: torch.Tensor,
-    sm_scale: float,
-    d_v: int = 512,
-    topk_length: torch.Tensor | None = None,
-    out: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """q [s_q, h, d_qk] bf16; kv [s_kv, d_qk] or [s_kv, 1, d_qk];
-    indices [s_q, topk] or [s_q, 1, topk] int32; returns (out [s_q, h, d_v],
-    lse [s_q, h] float32, natural log)."""
-    s_q, num_heads, d_qk = q.shape
-    if kv.dim() == 3:
-        assert kv.shape[1] == 1
-        kv = kv[:, 0]
+def _launch(q, kv, n_rows, stride_kv, stride_kp, indices, sm_scale, d_v, d_r, topk_length, out, fp8):
+    s_q, num_heads, _ = q.shape
     if indices.dim() == 3:
         assert indices.shape[1] == 1
         indices = indices[:, 0]
-    assert q.stride(-1) == 1 and kv.stride(-1) == 1 and indices.stride(-1) == 1
-    d_r = d_qk - d_v
-    assert d_r in (0, 64), f"unsupported d_qk={d_qk}"
+    assert q.stride(-1) == 1 and indices.stride(-1) == 1
     if out is None:
         out = q.new_empty((s_q, num_heads, d_v))
     assert out.stride(-1) == 1
     lse = torch.empty((s_q, num_heads), dtype=torch.float32, device=q.device)
     if s_q == 0:
         return out, lse
-    if d_r == 0:
-        # NoPE: pad a zero rope slot so the kernel keeps one shape.
-        raise NotImplementedError("NoPE (d_qk == d_v) not ported yet")
+    if topk_length is not None and topk_length.numel() != s_q:
+        # FlashMLA's mixed batch passes one length for every row
+        topk_length = topk_length.reshape(1).expand(s_q).contiguous()
     topk = indices.shape[-1]
     block_h = 16  # 32 exceeds GB10 shared memory (101 KB)
     block_k = 32
@@ -201,15 +207,15 @@ def sparse_mla_fwd_sm12x(
         pacc = pml = lse
     _sparse_mla_fwd_kernel[(s_q, hblocks, splits)](
         q, kv, indices, lens, out, lse, pacc, pml,
-        kv.shape[0], num_heads, topk, sm_scale * _LOG2E, per_split,
+        n_rows, num_heads, topk, sm_scale * _LOG2E, per_split,
         q.stride(0), q.stride(1),
-        kv.stride(0),
+        stride_kv, stride_kp,
         indices.stride(0),
         out.stride(0), out.stride(1),
         lse.stride(0), lse.stride(1),
         HAS_LENS=topk_length is not None,
         D_V=d_v, D_R=d_r,
-        BLOCK_H=block_h, BLOCK_K=block_k, NUM_SPLITS=splits,
+        BLOCK_H=block_h, BLOCK_K=block_k, NUM_SPLITS=splits, FP8=fp8,
         num_warps=4, num_stages=1,
     )
     if splits > 1:
@@ -220,3 +226,54 @@ def sparse_mla_fwd_sm12x(
             num_warps=4,
         )
     return out, lse
+
+
+def sparse_mla_fwd_sm12x(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    d_v: int = 512,
+    topk_length: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """bf16 cache. q [s_q, h, d_qk] bf16; kv [s_kv, d_qk] or [s_kv, 1, d_qk];
+    indices [s_q, topk] or [s_q, 1, topk] int32; returns (out [s_q, h, d_v],
+    lse [s_q, h] float32, natural log)."""
+    if kv.dim() == 3:
+        assert kv.shape[1] == 1
+        kv = kv[:, 0]
+    assert kv.stride(-1) == 1
+    d_r = q.shape[-1] - d_v
+    if d_r == 0:
+        raise NotImplementedError("NoPE (d_qk == d_v) not ported yet")
+    assert d_r == 64, f"unsupported d_qk={q.shape[-1]}"
+    return _launch(q, kv, kv.shape[0], kv.stride(0), 64 * kv.stride(0), indices, sm_scale, d_v, d_r,
+                   topk_length, out, fp8=False)
+
+
+FP8_DS_MLA_ROW_BYTES = 656
+
+
+def sparse_mla_fwd_sm12x_fp8(
+    q: torch.Tensor,
+    kv_pages: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    topk_length: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """fp8_ds_mla cache (DeepSeek V3.2 656-byte rows). q [s_q, h, 576] bf16;
+    kv_pages [..., 656] (any leading page dims, rows contiguous, any byte dtype);
+    indices [s_q, topk] global row ids (-1 = skip). Returns (out [s_q, h, 512],
+    lse [s_q, h] float32, natural log)."""
+    assert q.shape[-1] == 576, f"fp8_ds_mla needs d_qk 576, got {q.shape[-1]}"
+    kv = kv_pages.view(torch.uint8)
+    assert kv.shape[-1] == FP8_DS_MLA_ROW_BYTES, kv.shape
+    if kv.dim() == 2:
+        kv = kv.view(-1, 64, FP8_DS_MLA_ROW_BYTES)
+    kv = kv.reshape(-1, kv.shape[-2], FP8_DS_MLA_ROW_BYTES) if kv.dim() > 3 else kv
+    assert kv.dim() == 3 and kv.shape[1] == 64 and kv.stride(2) == 1, (kv.shape, kv.stride())
+    n_rows = kv.shape[0] * 64
+    return _launch(q, kv, n_rows, kv.stride(1), kv.stride(0), indices, sm_scale, 512, 64,
+                   topk_length, out, fp8=True)

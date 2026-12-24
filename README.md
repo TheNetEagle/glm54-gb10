@@ -18,33 +18,54 @@ Out of the box the official image does not run GLM-5.4 on GB10:
    its quantized modules in `quantized_layers` (and exclusions in `ignore`), so the 24 coda MoE layers get built as **bf16**
    experts: ~58 GiB extra per rank at TP8, and the boot runs out of memory. This one affects any GPU, not just GB10.
 
+## Choosing a config
+
+One image (`vllm-glm54:sm12x-p4`) runs both. The KV precision is a single launch flag, so you can switch between them
+without rebuilding. The fp8 code path only runs when `--kv-cache-dtype fp8_ds_mla` is set; without it, p4 behaves
+exactly like the bf16-only p3.
+
+| | **bf16 KV** (`recipes/glm-5.4-nvfp4-tp8-bf16kv.yaml`) | **fp8 KV** (`recipes/glm-5.4-nvfp4-tp8-fp8kv.yaml`) |
+|---|---|---|
+| KV pool, 8× GB10 | ~310K tokens (1.2 requests at 256K) | ~520K tokens (2.0 requests at 256K) |
+| Precision | reference (what the model was trained with) | e4m3 latent with power-of-two scales per 128 values; rope stays bf16 |
+| Quality evidence | quality gate, needles 131K / 250K | same gate and needles, plus exact recall 60/60 at ≤108K (identical to bf16) |
+| Maturity | more runtime on it | newer; not yet run past 262K context |
+| Pick it if | you want reference numerics, or are comparing against other hardware | you run long agent sessions or several large contexts at once |
+
+Speed is the same for both (~20 tok/s single stream). `recipes/experimental/` holds the eager bring-up config and
+MTP k=3, kept for debugging and comparison; neither is recommended.
+
+Want the bf16-only version of everything? Tag `v0.3-bf16` is the repo before the fp8 work.
+
 ## What's here
 
 | Path | What |
 |---|---|
-| `patch/sm12x_sparse_mla.py` | Triton sparse-MLA forward for SM12x that returns `(out, lse)` like FlashMLA's sparse kernel. MQA latent layout (d_qk 576 = 512 + 64 rope, d_v 512), top-k gather by index, optional `topk_length`. Split-K path + combine kernel for small grids (decode, MTP verify). |
-| `patch/apply_patch.py` | Applied at image build time; aborts if any anchor string is missing. (1) lets the FlashMLA-sparse backend register on capability 12.x, (2) routes its bf16 path to the kernel above on sm12x, (3) remaps `quantized_layers` / `ignore` from physical layers to every loop slot (and leaves entries for layers with no slot, like the MTP layer, untouched). |
-| `patch/Dockerfile` | Three-line overlay on `vllm/vllm-openai:glm54-arm64-cu132` → `vllm-glm54:sm12x-p3`. Nothing compiled. |
-| `recipes/` | Launch recipes (eugr spark-vllm-docker harness format) for eager, CUDA graphs + MTP k=2 (best) and k=3. |
+| `patch/sm12x_sparse_mla.py` | Triton sparse-MLA forward for SM12x that returns `(out, lse)` like FlashMLA's sparse kernels. MQA latent layout (d_qk 576 = 512 + 64 rope, d_v 512), top-k gather by index, optional `topk_length`. Split-K path + combine kernel for small grids (decode, MTP verify). Reads either the bf16 cache or the **fp8_ds_mla** cache (656-byte rows: e4m3 latent, 4 fp32 tile scales, bf16 rope, dequantized in registers; strided 64-row pages). |
+| `patch/apply_patch.py` | Applied at image build time; aborts if any anchor string is missing. (1) lets the FlashMLA-sparse backend register on capability 12.x, (2) routes its bf16 path to the kernel above on sm12x, (3) remaps `quantized_layers` / `ignore` from physical layers to every loop slot (and leaves entries for layers with no slot, like the MTP layer, untouched), (4) routes FlashMLA's fp8 sparse decode call (`flash_mla_with_kvcache`, SM90/100 only) to the kernel on sm12x, which enables `--kv-cache-dtype fp8_ds_mla`. |
+| `patch/Dockerfile` | Three-line overlay on `vllm/vllm-openai:glm54-arm64-cu132` → `vllm-glm54:sm12x-p4`. Nothing compiled. |
+| `recipes/` | Launch recipes (eugr spark-vllm-docker harness format): `bf16kv` and `fp8kv` (both CUDA graphs + MTP k=2), plus `experimental/` (eager, MTP k=3). |
 | `tests/test_kernel.py` | Kernel vs fp32 reference (9 shapes incl. empty rows, `topk_length`, split-heavy decode) + a perf table. |
+| `tests/test_kernel_fp8.py` | fp8 path vs a reference on the dequantized cache (padded page strides, scalar `topk_length`), plus error vs the unquantized cache. |
 | `tests/test_layout.py` | Checks the quant remap against the real RadixArk config: `python3 test_layout.py config.json`. |
 | `tests/tiny/` + `tests/tiny-model-smoke.sh` | A 6-layer GLM-5.4 with the real attention shapes and dummy weights, served on one Spark in a few GiB — tests the attention path in a minute instead of an 8-node boot. |
 | `tools/memwatch.sh` | Boot watchdog: polls MemAvailable on every node, tears down below a threshold. On unified memory a node that runs out freezes hard before vLLM logs anything. |
 | `tools/gate54.py` | Quality gate: 900-word essay (repetition / garbage check) + a parallel tool call. |
+| `tools/recall54.py`, `tools/needle54.py` | Exact-recall probe (20 random 12-char codes + a 64-digit serial at 16K/64K/128K) and needle-in-a-haystack, for KV precision A/B. |
 
 ## Build
 
 ```bash
-cd patch && docker build -t vllm-glm54:sm12x-p3 .     # on every node
+cd patch && docker build -t vllm-glm54:sm12x-p4 .     # on every node
 ```
 
 Kernel test (mounts this repo's `patch/` as `/port`):
 
 ```bash
-docker run --rm --gpus all -v $PWD/patch:/port -v $PWD/tests:/tests --entrypoint python3 vllm-glm54:sm12x-p3 /tests/test_kernel.py
+docker run --rm --gpus all -v $PWD/patch:/port -v $PWD/tests:/tests --entrypoint python3 vllm-glm54:sm12x-p4 /tests/test_kernel.py
 ```
 
-## Results (8× DGX Spark, 200G RoCE, TP8, bf16 KV, 256K max context)
+## Results: bf16 KV (8× DGX Spark, 200G RoCE, TP8, 256K max context)
 
 | Config | KV pool (tokens) | Decode, single stream |
 |---|---|---|
@@ -63,6 +84,35 @@ At MTP k=2 (full bench):
 | Cold prefill | 575–708 tok/s (115K prompt = 3.4 min to first token) |
 | Needle at 50 % depth | 131K found (3.9 min), 250K found (8.1 min) |
 
+## Results: fp8 KV (`--kv-cache-dtype fp8_ds_mla`, image p4)
+
+Same cluster and settings; the only change is the KV cache dtype.
+
+| | bf16 KV | fp8 KV |
+|---|---|---|
+| KV pool | 309–314K tokens | **519K tokens** (+65 %) |
+| Decode, single stream (MTP k=2) | 19.1–20.4 tok/s | 19.8 tok/s |
+| Exact recall (60 codes + 3 serials, 14K/54K/108K) | 60/60, 3/3 | 60/60, 3/3 |
+| Needle 250K | found | found (131K too) |
+| Quality gate | pass | pass |
+
+Full bench, same settings as the bf16 run:
+
+| | bf16 KV | fp8 KV |
+|---|---|---|
+| Decode, short / 32K context | 19.6 / 20.4 tok/s | 19.5 / 19.1 tok/s |
+| Concurrency 1 / 2 / 4 / 8 (aggregate) | 20.2 / 30.2 / 43.0 / 61.5 tok/s | 18.9 / 28.4 / 43.9 / 61.3 tok/s |
+| Cold prefill 1.9K / 7.3K / 29K / 116K | 708 / 658 / 620 / 575 tok/s | 626 / 658 / 640 / 604 tok/s |
+| MTP acceptance (k=2) | 0.59 | 0.58 |
+
+16 concurrent requests (fp8 only): 59.6 tok/s aggregate. `max_num_seqs` is 8, so half of them queue; this shows
+queuing, not 16-way decode. Raising `max_num_seqs` to use the bigger pool is untested.
+
+Not 2x because the indexer keys and the sliding-window cache don't shrink. On GB10 GLM writes power-of-two scales
+(continuous scales need SM100 / TP1). The recall probe was saturated on both, so it shows no loss, not a measured zero.
+
+## Common to both
+
 Weights load in ~3 min (56 GiB per rank), boot to ready ~10 min. Every config passed the gate (coherent long prose,
 parallel tool calls with the `glm47` parser, reasoning separated with `glm45`).
 
@@ -71,7 +121,8 @@ Kernel, one GB10, 8 heads (TP8), top-2048: 1 token 0.031 ms, 8 tokens 0.050 ms, 
 Notes:
 - `gpu_memory_utilization 0.75` is the ceiling: some nodes drop to 3–6 GiB free during load.
 - The chat template has no thinking-off switch: `reasoning_effort` is `low` or `high`, default **max**.
-- Not done yet: fp8 KV (`fp8_ds_mla` path not ported), `loop_kv_cache_layer_sharding`, vision, DFlash2.
+- Clients must allow at least ~2K output tokens: GLM-5.4 always reasons first, and a short `max_tokens` returns empty content.
+- Not done yet: `loop_kv_cache_layer_sharding`, a longer `max_model_len` on the fp8 pool, vision, DFlash2.
 
 ## Status
 
