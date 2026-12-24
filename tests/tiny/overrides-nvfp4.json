@@ -1,0 +1,40 @@
+{
+ "text_config": {
+  "first_k_dense_replace": 2,
+  "indexer_types": [
+   "full",
+   "full",
+   "full",
+   "shared",
+   "full",
+   "shared"
+  ],
+  "layer_types": [
+   "indexed_attention",
+   "indexed_attention",
+   "indexed_attention",
+   "indexed_attention",
+   "indexed_attention",
+   "indexed_attention"
+  ],
+  "loop_coda_layers": 2,
+  "loop_layers": 2,
+  "loop_prelude_layers": 2,
+  "mlp_layer_types": [
+   "dense",
+   "dense",
+   "sparse",
+   "sparse",
+   "sparse",
+   "sparse"
+  ],
+  "num_hidden_layers": 6,
+  "num_nextn_predict_layers": 0,
+  "pad_token_id": 0,
+  "vocab_size": 16384
+ },
+ "vision_config": {
+  "depth": 2
+ },
+ "drop_quantization_config": false
+}
