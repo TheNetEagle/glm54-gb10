@@ -106,7 +106,9 @@ Full bench, same settings as the bf16 run:
 | MTP acceptance (k=2) | 0.59 | 0.58 |
 
 16 concurrent requests (fp8 only): 59.6 tok/s aggregate. `max_num_seqs` is 8, so half of them queue; this shows
-queuing, not 16-way decode. Raising `max_num_seqs` to use the bigger pool is untested.
+queuing, not 16-way decode. `max_num_seqs` stays at 8 on purpose: even the fp8 pool holds only ~5 sequences
+at 100K tokens each, so more slots would mostly lead to preemption and recompute for long-context agent workloads.
+Raise it only if your requests are short.
 
 Not 2x because the indexer keys and the sliding-window cache don't shrink. On GB10 GLM writes power-of-two scales
 (continuous scales need SM100 / TP1). The recall probe was saturated on both, so it shows no loss, not a measured zero.
