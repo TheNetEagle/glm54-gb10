@@ -32,8 +32,26 @@ exactly like the bf16-only p3.
 | Maturity | more runtime on it | newer; not yet run past 262K context |
 | Pick it if | you want reference numerics, or are comparing against other hardware | you run long agent sessions or several large contexts at once |
 
-Speed is the same for both (~20 tok/s single stream). `recipes/experimental/` holds the eager bring-up config and
-MTP k=3, kept for debugging and comparison; neither is recommended.
+Speed is the same for both (~20 tok/s single stream).
+
+**More KV: DCP (decode context parallelism), fp8 KV only.** MLA's latent KV is shared by all heads, so under TP8 every
+rank holds a full copy of the cache. `--decode-context-parallel-size N` splits the tokens across N ranks instead
+(each rank stores every Nth token, attends over its share, and the partial results are merged exactly via their
+log-sum-exp). Across Sparks the extra query gather and merge run over NCCL on the RoCE fabric, which is the speed cost.
+
+| | **fp8 KV** | **fp8 KV + DCP2** (`recipes/glm-5.4-nvfp4-tp8-fp8kv-dcp2.yaml`) | fp8 KV + DCP4 (`recipes/experimental/…-dcp4.yaml`) |
+|---|---|---|---|
+| KV pool, 8× GB10 | ~520–540K tokens | **~884K tokens** (3.4 requests at 256K) | ~1.44M tokens (5.5 at 256K) |
+| Cold prefill | 604–658 tok/s | 524–563 tok/s | 276–338 tok/s |
+| Decode, short / 32K | 19.5 / 19.1 tok/s | 18.3 / 18.4 tok/s | 16.9 / 15.4 tok/s |
+| Aggregate at 8 concurrent | 61.3 tok/s | 57.1 tok/s | 42.3 tok/s |
+| Pick it if | speed matters most | **long agent sessions (our default)** | you need the biggest pool and can wait on prefill |
+
+DCP2 is the knee: +64 % pool for 6–13 % speed. Not 2× because only the main latent is split (indexer keys,
+the sliding window and buffers stay replicated). DCP2 is the tightest config on memory: one node dropped to 4 GiB
+free during load. All three passed the same gate, recall 60/60 + 3/3 and needles at 131K / 250K.
+
+`recipes/experimental/` holds the eager bring-up config, MTP k=3 and DCP4, kept for debugging and comparison.
 
 Want the bf16-only version of everything? Tag `v0.3-bf16` is the repo before the fp8 work.
 
@@ -44,8 +62,9 @@ Want the bf16-only version of everything? Tag `v0.3-bf16` is the repo before the
 | `patch/sm12x_sparse_mla.py` | Triton sparse-MLA forward for SM12x that returns `(out, lse)` like FlashMLA's sparse kernels. MQA latent layout (d_qk 576 = 512 + 64 rope, d_v 512), top-k gather by index, optional `topk_length`. Split-K path + combine kernel for small grids (decode, MTP verify). Reads either the bf16 cache or the **fp8_ds_mla** cache (656-byte rows: e4m3 latent, 4 fp32 tile scales, bf16 rope, dequantized in registers; strided 64-row pages). |
 | `patch/apply_patch.py` | Applied at image build time; aborts if any anchor string is missing. (1) lets the FlashMLA-sparse backend register on capability 12.x, (2) routes its bf16 path to the kernel above on sm12x, (3) remaps `quantized_layers` / `ignore` from physical layers to every loop slot (and leaves entries for layers with no slot, like the MTP layer, untouched), (4) routes FlashMLA's fp8 sparse decode call (`flash_mla_with_kvcache`, SM90/100 only) to the kernel on sm12x, which enables `--kv-cache-dtype fp8_ds_mla`. |
 | `patch/Dockerfile` | Three-line overlay on `vllm/vllm-openai:glm54-arm64-cu132` → `vllm-glm54:sm12x-p4`. Nothing compiled. |
-| `recipes/` | Launch recipes (eugr spark-vllm-docker harness format): `bf16kv` and `fp8kv` (both CUDA graphs + MTP k=2), plus `experimental/` (eager, MTP k=3). |
+| `recipes/` | Launch recipes (eugr spark-vllm-docker harness format): `bf16kv` and `fp8kv` (both CUDA graphs + MTP k=2), `fp8kv-dcp2`, plus `experimental/` (eager, MTP k=3, DCP4). |
 | `tests/test_kernel.py` | Kernel vs fp32 reference (9 shapes incl. empty rows, `topk_length`, split-heavy decode) + a perf table. |
+| `tests/test_kernel_dcp.py` | DCP inputs: shards the cache over 2/4 simulated ranks (both interleave modes, `-1` holes, compacted indices, rows with nothing local), runs the kernel per rank and LSE-merges, vs attention over the full cache. Needs `test_kernel_fp8.py` next to it. |
 | `tests/test_kernel_fp8.py` | fp8 path vs a reference on the dequantized cache (padded page strides, scalar `topk_length`), plus error vs the unquantized cache. |
 | `tests/test_layout.py` | Checks the quant remap against the real RadixArk config: `python3 test_layout.py config.json`. |
 | `tests/tiny/` + `tests/tiny-model-smoke.sh` | A 6-layer GLM-5.4 with the real attention shapes and dummy weights, served on one Spark in a few GiB — tests the attention path in a minute instead of an 8-node boot. |
@@ -113,7 +132,20 @@ Raise it only if your requests are short.
 Not 2x because the indexer keys and the sliding-window cache don't shrink. On GB10 GLM writes power-of-two scales
 (continuous scales need SM100 / TP1). The recall probe was saturated on both, so it shows no loss, not a measured zero.
 
-## Common to both
+## Results: DCP (fp8 KV, image p4, same bench as above)
+
+| | fp8 KV | + DCP2 | + DCP4 |
+|---|---|---|---|
+| KV pool | 538,489 | **883,878** | 1,443,267 |
+| Cold prefill 1.9K / 7.3K / 29K / 116K | 626 / 658 / 640 / 604 | 557 / 563 / 539 / 524 | 278 / 330 / 338 / 276 tok/s |
+| Decode, short / 32K | 19.5 / 19.1 | 18.3 / 18.4 | 16.9 / 15.4 tok/s |
+| Concurrency 1 / 2 / 4 / 8 / 16 | 18.9 / 28.4 / 43.9 / 61.3 / 59.6 | 17.3 / 27.5 / 41.9 / 57.1 / 56.8 | 15.4 / 22.8 / 34.4 / 42.3 / 40.9 tok/s |
+| Needle 131K / 250K, time to first token | — | 4.2 / 8.4 min | 7.8 / 17.1 min |
+| MTP acceptance | 0.58 | 0.57 | 0.59 |
+
+`max_num_seqs` stays 8 in all three, so the 16-way row is queuing.
+
+## Common to all
 
 Weights load in ~3 min (56 GiB per rank), boot to ready ~10 min. Every config passed the gate (coherent long prose,
 parallel tool calls with the `glm47` parser, reasoning separated with `glm45`).
@@ -124,7 +156,7 @@ Notes:
 - `gpu_memory_utilization 0.75` is the ceiling: some nodes drop to 3–6 GiB free during load.
 - The chat template has no thinking-off switch: `reasoning_effort` is `low` or `high`, default **max**.
 - Clients must allow at least ~2K output tokens: GLM-5.4 always reasons first, and a short `max_tokens` returns empty content.
-- Not done yet: `loop_kv_cache_layer_sharding`, a longer `max_model_len` on the fp8 pool, vision, DFlash2.
+- Not done yet: `loop_kv_cache_layer_sharding`, a longer `max_model_len` on the bigger pools, vision, DFlash2.
 
 ## Status
 
