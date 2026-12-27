@@ -145,6 +145,24 @@ Not 2x because the indexer keys and the sliding-window cache don't shrink. On GB
 
 `max_num_seqs` stays 8 in all three, so the 16-way row is queuing.
 
+## Tried and rejected: DFlash2 drafter
+
+[`Inferact/GLM-5.4-DFlash2`](https://huggingface.co/Inferact/GLM-5.4-DFlash2) (1.92B, `method: dflash`, k=7, probabilistic
+draft + block rejection), on the DCP2 config:
+
+| | MTP k=2 | DFlash2 k=7 |
+|---|---|---|
+| KV pool | 883,878 | 807,463 |
+| Tokens per step | 2.15 | 2.74 (25 % of 7 accepted) |
+| Decode, short / 32K | 18.3 / 18.4 | 16.6 / 18.1 tok/s |
+| Concurrency 1 / 2 / 4 / 8 | 17.3 / 27.5 / 41.9 / 57.1 | 15.5 / 22.4 / 28.8 / 36.8 tok/s |
+| Cold prefill | ~545 | ~540 tok/s |
+
+The drafter has 12 KV heads, so it can't be split 8 ways: every rank runs the full 1.9B bf16 model each step, plus
+verifying 8 tokens per sequence instead of 3. On 273 GB/s that costs more than the extra 0.6 tokens per step buy, and
+the gap grows with load. If you try it anyway, set `"draft_tensor_parallel_size": 1` in the speculative config;
+left unset it defaults to the target TP and fails with `total_num_kv_heads % tp_size`.
+
 ## Common to all
 
 Weights load in ~3 min (56 GiB per rank), boot to ready ~10 min. Every config passed the gate (coherent long prose,
@@ -156,7 +174,7 @@ Notes:
 - `gpu_memory_utilization 0.75` is the ceiling: some nodes drop to 3–6 GiB free during load.
 - The chat template has no thinking-off switch: `reasoning_effort` is `low` or `high`, default **max**.
 - Clients must allow at least ~2K output tokens: GLM-5.4 always reasons first, and a short `max_tokens` returns empty content.
-- Not done yet: `loop_kv_cache_layer_sharding`, a longer `max_model_len` on the bigger pools, vision, DFlash2.
+- Not done yet: `loop_kv_cache_layer_sharding`, a longer `max_model_len` on the bigger pools, vision.
 
 ## Status
 
