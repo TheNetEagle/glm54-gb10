@@ -163,6 +163,39 @@ verifying 8 tokens per sequence instead of 3. On 273 GB/s that costs more than t
 the gap grows with load. If you try it anyway, set `"draft_tensor_parallel_size": 1` in the speculative config;
 left unset it defaults to the target TP and fails with `total_num_kv_heads % tp_size`.
 
+## Recommended host setting: turn off proactive memory compaction
+
+Long prefills can slow down every 30 to 35 seconds even though nothing is wrong with vLLM or the network. The cause is
+Linux background memory compaction. With weights and KV cache filling unified memory, the little that is left fragments.
+Above 90% fragmentation the kernel starts compacting in the background, makes no real progress, and retries about every
+32 s. GPU work on that node slows down during each pass, and with TP8 the other seven nodes wait for it.
+
+On every node:
+
+```bash
+echo 'vm.compaction_proactiveness = 0' | sudo tee /etc/sysctl.d/90-gb10-compaction.conf
+sudo sysctl -p /etc/sysctl.d/90-gb10-compaction.conf
+```
+
+The kernel still compacts on demand when an allocation needs it. To undo: delete the file and run
+`sudo sysctl -w vm.compaction_proactiveness=20`.
+
+Measured in one engine process without a restart, cold ~117K-token prompts, only the sysctl changed:
+
+| `vm.compaction_proactiveness` | Prefill | Slowest 4K chunk | Compaction passes (8 nodes) |
+|---|---|---|---|
+| 0 | 782 tok/s | 5.6 s | 0 |
+| 20 (default) | 728 tok/s | 7.6 s | 15 |
+| 0 | 761 tok/s | 5.6 s | 0 |
+
+- This was on a newer vLLM nightly (c314ea5e6) with these patches, not the p4 image. On p4 the nodes were only 26 to 72%
+  fragmented and no pass ran (753 to 763 tok/s with the default). Any build can hit it once fragmentation passes 90%.
+- These numbers also come from a faster network setup than the results tables above, so don't compare them directly.
+- To check: `grep compact_daemon_migrate_scanned /proc/vmstat` rises while serving if background compaction is running.
+- Not tested: decode, single-node setups, and weeks of uptime with it off.
+
+Details: [vllm-project/vllm#79577](https://github.com/vllm-project/vllm/issues/79577).
+
 ## Common to all
 
 Weights load in ~3 min (56 GiB per rank), boot to ready ~10 min. Every config passed the gate (coherent long prose,
